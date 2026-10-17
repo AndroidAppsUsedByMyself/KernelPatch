@@ -242,6 +242,13 @@ static char *bytes_to_hexstr(const unsigned char *data, int len)
     return buf;
 }
 
+static bool show_secrets;
+
+void patch_set_show_secrets(bool enabled)
+{
+    show_secrets = enabled;
+}
+
 void print_preset_info(preset_t *preset)
 {
     setup_header_t *header = &preset->header;
@@ -257,12 +264,13 @@ void print_preset_info(preset_t *preset)
     fprintf(stdout, "compile_time=%s\n", header->compile_time);
     fprintf(stdout, "config=%s,%s\n", is_android ? "android" : "linux", is_debug ? "debug" : "release");
     fprintf(stdout, "arch=%s\n", is_x86_64 ? "x86_64" : "arm64");
-    fprintf(stdout, "superkey=%s\n", setup->superkey);
+    fprintf(stdout, "superkey=%.*s\n", SUPER_KEY_LEN,
+            show_secrets ? (const char *)setup->superkey : "<redacted>");
 
     // todo: remove compat version
     if (ver_num > 0xa04) {
         char *hexstr = bytes_to_hexstr(setup->root_superkey, ROOT_SUPER_KEY_HASH_LEN);
-        fprintf(stdout, "root_superkey=%s\n", hexstr);
+        fprintf(stdout, "root_superkey=%s\n", show_secrets ? hexstr : "<redacted>");
         free(hexstr);
     }
 
@@ -577,31 +585,22 @@ static int patch_update_x86(const char *kimg_path, const char *kpimg_path, const
     return rc;
 }
 
-int patch_update_img(const char *kimg_path, const char *kpimg_path, const char *out_path, const char *superkey,
-                     bool root_key, const char **additional, extra_config_t *extra_configs, int extra_config_num)
+int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path, const char *superkey,
+                         bool root_key, const char **additional, extra_config_t *extra_configs,
+                         int extra_config_num, char **out_kimg, int *out_kimg_len)
 {
-    set_log_enable(true);
-
     if (!kpimg_path) tools_loge_exit("empty kpimg\n");
-    if (!out_path) tools_loge_exit("empty out image path\n");
     if (!superkey && !root_key) tools_loge_exit("empty superkey\n");
-
-    char *probe = NULL;
-    int probe_len = 0;
-    read_file(kimg_path, &probe, &probe_len);
-    bool x86_bzimage = is_x86_bzimage(probe, probe_len);
-    free(probe);
-    if (x86_bzimage) {
-        int rc = patch_update_x86(kimg_path, kpimg_path, out_path, superkey, root_key, additional,
-                                  extra_config_num);
-        set_log_enable(false);
-        return rc;
-    }
+    if (!out_kimg || !out_kimg_len) tools_loge_exit("empty out kernel buffer\n");
+    *out_kimg = NULL;
+    *out_kimg_len = 0;
 
     patched_kimg_t pimg = { 0 };
-    kernel_file_t kernel_file;
-    read_kernel_file(kimg_path, &kernel_file);
-    if (kernel_file.is_uncompressed_img) tools_logw("kernel image with UNCOMPRESSED_IMG header\n");
+    kernel_file_t kernel_file = { 0 };
+    kernel_file.kfile = (char *)kimg;
+    kernel_file.kimg = (char *)kimg;
+    kernel_file.kfile_len = kimg_len;
+    kernel_file.kimg_len = kimg_len;
 
     int rc = parse_image_patch_info(kernel_file.kimg, kernel_file.kimg_len, &pimg);
     if (rc) tools_loge_exit("parse kernel image error\n");
@@ -626,10 +625,10 @@ int patch_update_img(const char *kimg_path, const char *kpimg_path, const char *
         }else{
             tools_logi("disabled PI_MAP for kernel version > 6.12.23\n");
         }
-        
-        
+
+
     }
-    
+
     if (analyze_kallsym_info(&kallsym, kallsym_kimg, pimg.ori_kimg_len, ARM64, 1)) {
         tools_loge_exit("analyze_kallsym_info error\n");
     }
@@ -641,6 +640,15 @@ int patch_update_img(const char *kimg_path, const char *kpimg_path, const char *
         tools_logw("kernel IKCONFIG blob not found (rc=%d), kconfig unavailable at runtime\n", kcfg_rc);
     } else {
         tools_logi("ikconfig gzip blob at 0x%zx, size 0x%zx (runtime puff)\n", kcfg_start, kcfg_bytes);
+    }
+
+    // locate the kernel's embedded BTF blob (CONFIG_DEBUG_INFO_BTF)
+    size_t btf_start = 0, btf_bytes = 0;
+    int btf_rc = find_btf_blob(kallsym_kimg, pimg.ori_kimg_len, &btf_start, &btf_bytes);
+    if (btf_rc) {
+        tools_logw("kernel BTF blob not found (rc=%d), btf unavailable at runtime\n", btf_rc);
+    } else {
+        tools_logi("btf blob at 0x%zx, size 0x%zx\n", btf_start, btf_bytes);
     }
 
     // kpimg
@@ -794,7 +802,7 @@ int patch_update_img(const char *kimg_path, const char *kpimg_path, const char *
     }
     if (sync_size > 0) {
         memcpy(out_kernel_file.kimg + sync_start, kallsym_kimg + sync_start, sync_size);
-        tools_logi("Synced NOP modifications from kallsym_kimg to output file (offset: 0x%x, size: 0x%x)\n", 
+        tools_logi("Synced NOP modifications from kallsym_kimg to output file (offset: 0x%x, size: 0x%x)\n",
                    sync_start, sync_size);
     }
 
@@ -844,7 +852,7 @@ int patch_update_img(const char *kimg_path, const char *kpimg_path, const char *
 
     // superkey
     if (!root_key) {
-        tools_logi("superkey: %s\n", superkey);
+        tools_logi("superkey configured (value omitted)\n");
         strncpy((char *)setup->superkey, superkey, SUPER_KEY_LEN - 1);
     } else if (superkey && superkey[0] != '\0') {
         int len = SHA256_BLOCK_SIZE > ROOT_SUPER_KEY_HASH_LEN ? ROOT_SUPER_KEY_HASH_LEN : SHA256_BLOCK_SIZE;
@@ -854,9 +862,7 @@ int patch_update_img(const char *kimg_path, const char *kpimg_path, const char *
         sha256_update(&ctx, (const BYTE *)superkey, strnlen(superkey, SUPER_KEY_LEN));
         sha256_final(&ctx, buf);
         memcpy(setup->root_superkey, buf, len);
-        char *hexstr = bytes_to_hexstr(setup->root_superkey, len);
-        tools_logi("root superkey hash: %s\n", hexstr);
-        free(hexstr);
+        tools_logi("root superkey verifier configured (value omitted)\n");
     } else {
         memset(setup->root_superkey, 0, ROOT_SUPER_KEY_HASH_LEN);
         tools_logi("root_key mode with empty superkey: root_superkey zeroed\n");
@@ -919,27 +925,84 @@ int patch_update_img(const char *kimg_path, const char *kpimg_path, const char *
         setup->kconfig_size = (int64_t)kcfg_bytes;
     }
 
+    // record BTF blob location for runtime parsing
+    if (!btf_rc) {
+        setup->btf_offset = (int64_t)btf_start;
+        setup->btf_size = (int64_t)btf_bytes;
+    }
+
     if ((is_be() ^ kinfo->is_be)) {
         setup->kconfig_offset = i64swp(setup->kconfig_offset);
         setup->kconfig_size = i64swp(setup->kconfig_size);
+        setup->btf_offset = i64swp(setup->btf_offset);
+        setup->btf_size = i64swp(setup->btf_size);
     }
 
     // guard extra
     patch_extra_item_t empty_item = { 0 };
     extra_append(out_kernel_file.kimg, (void *)&empty_item, sizeof(empty_item), &current_offset);
 
-    write_kernel_file(&out_kernel_file, out_path);
+    // transfer ownership of the patched kernel buffer to the caller
+    *out_kimg = out_kernel_file.kfile;
+    *out_kimg_len = out_kernel_file.kfile_len;
+    out_kernel_file.kfile = NULL;
 
     // free
     free(kallsym_kimg);
     free(kpimg);
     free_kernel_file(&out_kernel_file);
+
+    return 0;
+}
+
+int patch_update_img(const char *kimg_path, const char *kpimg_path, const char *out_path, const char *superkey,
+                     bool root_key, const char **additional, extra_config_t *extra_configs, int extra_config_num)
+{
+    set_log_enable(true);
+
+    if (!kpimg_path) tools_loge_exit("empty kpimg\n");
+    if (!out_path) tools_loge_exit("empty out image path\n");
+    if (!superkey && !root_key) tools_loge_exit("empty superkey\n");
+
+    char *probe = NULL;
+    int probe_len = 0;
+    read_file(kimg_path, &probe, &probe_len);
+    bool x86_bzimage = is_x86_bzimage(probe, probe_len);
+    free(probe);
+    if (x86_bzimage) {
+        int rc = patch_update_x86(kimg_path, kpimg_path, out_path, superkey, root_key, additional,
+                                  extra_config_num);
+        set_log_enable(false);
+        return rc;
+    }
+
+    kernel_file_t kernel_file;
+    read_kernel_file(kimg_path, &kernel_file);
+    if (kernel_file.is_uncompressed_img) tools_logw("kernel image with UNCOMPRESSED_IMG header\n");
+
+    char *out_kimg = NULL;
+    int out_kimg_len = 0;
+    int rc = patch_update_img_buf(kernel_file.kimg, kernel_file.kimg_len, kpimg_path, superkey, root_key,
+                                  additional, extra_configs, extra_config_num, &out_kimg, &out_kimg_len);
+
+    if (!rc) {
+        if (kernel_file.is_uncompressed_img) {
+            kernel_file_t out_file = { 0 };
+            new_kernel_file(&out_file, &kernel_file, out_kimg_len, false);
+            memcpy(out_file.kimg, out_kimg, out_kimg_len);
+            write_kernel_file(&out_file, out_path);
+            free_kernel_file(&out_file);
+        } else {
+            write_file(out_path, out_kimg, out_kimg_len, false);
+        }
+        tools_logi("patch done: %s\n", out_path);
+    }
+
+    if (out_kimg) free(out_kimg);
     free_kernel_file(&kernel_file);
 
-    tools_logi("patch done: %s\n", out_path);
-
     set_log_enable(false);
-    return 0;
+    return rc;
 }
 
 int unpatch_img(const char *kimg_path, const char *out_path)
@@ -997,13 +1060,12 @@ int reset_key(const char *kimg_path, const char *out_path, const char *superkey)
     preset_t *preset = get_preset(kernel_file.kimg, kernel_file.kimg_len);
     if (!preset) tools_loge_exit("not patched kernel image\n");
 
-    char *origin_key = strdup((char *)preset->setup.superkey);
+    memset(preset->setup.superkey, 0, sizeof(preset->setup.superkey));
     strcpy((char *)preset->setup.superkey, superkey);
-    tools_logi("reset superkey: %s -> %s\n", origin_key, preset->setup.superkey);
+    tools_logi("superkey updated (values omitted)\n");
 
     write_kernel_file(&kernel_file, out_path);
 
-    free(origin_key);
     free_kernel_file(&kernel_file);
 
     return 0;

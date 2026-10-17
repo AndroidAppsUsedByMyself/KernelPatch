@@ -136,7 +136,6 @@ static const char user_rc_data[] = { //
     "on property:sys.boot_completed=1\n"
     "    exec -- " SUPERCMD " su -Z " MAGISK_SCTX " exec " APD_PATH " -s %s boot-completed\n"
     "    exec -- " SUPERCMD " su event boot-completed\n"
-    "    exec -- " SUPERCMD " su -Z " MAGISK_SCTX " exec " APD_PATH " uid-listener &\n"
     "    rm " REPLACE_RC_FILE "\n"
     "    exec -- " SUPERCMD " su -Z " MAGISK_SCTX " -c \"mv -f " DEV_LOG_DIR " " AP_LOG_DIR "\"\n"
     ""
@@ -760,6 +759,20 @@ struct apk_outer_ctx {
     char *inner_path; /* heap-allocated: "/data/app/~~<hash>/" */
     size_t inner_path_len;
     const char *package;
+};
+
+/* Old-kernel (< 6.1) variant.  The two-phase scan (collect "~~" names first,
+ * descend afterwards) applies to OLD kernels only: opening a child directory
+ * while the outer iterate holds the directory inode lock self-deadlocks there.
+ * New kernels use the original in-iterate descent in apk_outer_actor. */
+struct apk_outer_ctx_int {
+    struct dir_context_int dctx; /* MUST be first member */
+    char *result;
+    size_t result_len;
+    int found;
+    char *inner_path; /* heap-allocated: "/data/app/~~<hash>/" */
+    size_t inner_path_len;
+    const char *package;
     /* Phase-1 collection: "~~" subdir names recorded while iterating (no file
      * opens happen inside the iterate — that would re-take the directory lock
      * and deadlock on 4.x).  names is a flat vmalloc array, name_len per slot. */
@@ -769,33 +782,18 @@ struct apk_outer_ctx {
     int name_len;
 };
 
-struct apk_outer_ctx_int {
-    struct dir_context_int dctx; /* MUST be first member */
-    char *result;
-    size_t result_len;
-    int found;
-    char *inner_path; /* heap-allocated: "/data/app/~~<hash>/" */
-    size_t inner_path_len;
-    const char *package;
-    /* Phase-1 collection, see apk_outer_ctx. */
-    char *names;
-    int name_count;
-    int max_names;
-    int name_len;
-};
-
 /*
- * Outer callback (phase 1): scan /data/app/ once.  Match the flat layout
- * directly, otherwise RECORD "~~" scramble subdir names.  No filp_open happens
- * here: the outer iterate holds the directory inode lock on 4.x and opening a
- * child re-takes it -> self-deadlock.  The inner dirs are descended afterwards,
- * in find_trusted_manager_apk_path, once the iterate has released the lock.
+ * Outer callback (new kernels >= 6.1, original method): scan /data/app/ for
+ * ~~* scramble directories and descend into each one inside the iterate.
  */
 static bool apk_outer_actor(struct dir_context *dctx,
                             const char *name, int namelen,
                             loff_t offset, u64 ino, unsigned int d_type)
 {
     struct apk_outer_ctx *ctx = container_of(dctx, struct apk_outer_ctx, dctx);
+    struct apk_inner_ctx *inner;
+    struct file *inner_dir;
+    int len;
 
     if (!ctx)
         return false;
@@ -803,34 +801,42 @@ static bool apk_outer_actor(struct dir_context *dctx,
     if (ctx->found)
         return false;
 
-    /* flat layout: /data/app/<pkg>-<n>/base.apk (pre-Android-11). */
-    {
-        const char *pkg = ctx->package;
-        size_t plen = strnlen(pkg, 128);
-        if (namelen > (int)plen && !memcmp(name, pkg, plen) && name[plen] == '-') {
-            static const char outer_dir[] = "/data/app/";
-            static const char base_apk[] = "/base.apk";
-            size_t olen = sizeof(outer_dir) - 1;
-            size_t blen = sizeof(base_apk);
-            if (olen + (size_t)namelen + blen < ctx->result_len) {
-                memcpy(ctx->result, outer_dir, olen);
-                memcpy(ctx->result + olen, name, namelen);
-                memcpy(ctx->result + olen + namelen, base_apk, blen);
-                ctx->found = 1;
-                return false;
-            }
-            return true;
-        }
+    if (namelen < 2 || name[0] != '~' || name[1] != '~')
+        return true;
+
+    len = snprintf(ctx->inner_path, ctx->inner_path_len,
+                   "/data/app/%.*s/", namelen, name);
+    if (len <= 0 || len >= (int)ctx->inner_path_len)
+        return true;
+
+    inner_dir = filp_open(ctx->inner_path, O_RDONLY | O_NOFOLLOW, 0);
+    if (IS_ERR(inner_dir))
+        return true;
+
+    inner = vmalloc(sizeof(*inner));
+    if (!inner) {
+        filp_close(inner_dir, 0);
+        return true;
+    }
+    memset(inner, 0, sizeof(*inner));
+
+    inner->dctx.actor = apk_inner_actor;
+    inner->dctx.pos = 0;
+    inner->outer_dir = ctx->inner_path;
+    inner->result = ctx->result;
+    inner->result_len = ctx->result_len;
+    inner->package = ctx->package;
+
+    iterate_dir(inner_dir, &inner->dctx);
+    filp_close(inner_dir, 0);
+
+    if (inner->found) {
+        ctx->found = 1;
+        vfree(inner);
+        return false;
     }
 
-    if (namelen >= 2 && name[0] == '~' && name[1] == '~') {
-        if (ctx->name_count < ctx->max_names && namelen < ctx->name_len) {
-            char *slot = ctx->names + ctx->name_count * ctx->name_len;
-            memcpy(slot, name, namelen);
-            slot[namelen] = '\0';
-            ctx->name_count++;
-        }
-    }
+    vfree(inner);
     return true;
 }
 /* https://elixir.bootlin.com/linux/v6.0.19/source/include/linux/fs.h#L2049 */
@@ -890,6 +896,7 @@ static int find_trusted_manager_apk_path(char *apk_path,
     log_boot("finding apk path for package: %s\n", trusted_managers[index].package);
     struct apk_outer_ctx *outer = NULL;
     struct apk_outer_ctx_int *outer_int = NULL;
+    struct apk_inner_ctx *flat = NULL;
     struct file *app_dir;
     struct file *inner_dir;
     int rc = -ENOENT;
@@ -912,19 +919,18 @@ static int find_trusted_manager_apk_path(char *apk_path,
     apk_path[0] = '\0';
 
     if (kver >= VERSION(6, 1, 0)) {
+        flat = vmalloc(sizeof(*flat));
+        if (!flat) { rc = -ENOMEM; goto out_free; }
+
         outer = vmalloc(sizeof(*outer));
         if (!outer) { rc = -ENOMEM; goto out_free; }
 
+        memset(flat, 0, sizeof(*flat));
         memset(outer, 0, sizeof(*outer));
 
         outer->inner_path = vmalloc(256);
         if (!outer->inner_path) { rc = -ENOMEM; goto out_free; }
         outer->inner_path_len = 256;
-
-        outer->name_len = 64;
-        outer->max_names = 256;
-        outer->names = vmalloc((size_t)outer->max_names * outer->name_len);
-        if (!outer->names) { rc = -ENOMEM; goto out_free; }
     } else {
         outer_int = vmalloc(sizeof(*outer_int));
         if (!outer_int) { rc = -ENOMEM; goto out_free; }
@@ -952,11 +958,26 @@ static int find_trusted_manager_apk_path(char *apk_path,
         goto out_free;
     }
 
-    /* Phase 1: iterate /data/app ONCE, collecting "~~" subdir names.  No file
-     * opens during iteration: the outer iterate holds the directory inode lock
-     * on 4.x and opening a child re-takes it (self-deadlock, seen as a boot
-     * hang).  The flat layout is matched inline (no open needed). */
     if (kver >= VERSION(6, 1, 0)) {
+        /* Original method (new kernels): Pass1 = flat layout scan, then a
+         * rewind and Pass2 over "~~" scramble dirs with in-iterate descent. */
+        flat->dctx.actor = apk_inner_actor;
+        flat->dctx.pos = 0;
+        flat->outer_dir = "/data/app/";
+        flat->result = apk_path;
+        flat->result_len = apk_path_len;
+        flat->package = pkg_buf;
+
+        iterate_dir(app_dir, &flat->dctx);
+
+        if (flat->found) {
+            log_boot("apk found (flat): %s\n", apk_path);
+            rc = 0;
+            goto out;
+        }
+
+        vfs_llseek(app_dir, 0, SEEK_SET);
+
         outer->dctx.actor = apk_outer_actor;
         outer->dctx.pos = 0;
         outer->result = apk_path;
@@ -964,7 +985,18 @@ static int find_trusted_manager_apk_path(char *apk_path,
         outer->package = pkg_buf;
 
         iterate_dir(app_dir, &outer->dctx);
+
+        if (outer->found) {
+            log_boot("apk found (scramble): %s\n", apk_path);
+            rc = 0;
+            goto out;
+        }
     } else {
+        /* Old kernels (<= 4.x): two-phase scan.  Phase 1 iterates /data/app
+         * ONCE, collecting "~~" subdir names.  No file opens during iteration:
+         * the outer iterate holds the directory inode lock and opening a child
+         * re-takes it (self-deadlock, seen as a boot hang).  The flat layout is
+         * matched inline (no open needed). */
         outer_int->dctx.actor = apk_outer_actor_int;
         outer_int->dctx.pos = 0;
         outer_int->result = apk_path;
@@ -974,38 +1006,15 @@ static int find_trusted_manager_apk_path(char *apk_path,
         iterate_dir_int(app_dir, &outer_int->dctx);
     }
 
-    if ((outer && outer->found) || (outer_int && outer_int->found)) {
+    if (outer_int && outer_int->found) {
         log_boot("apk found: %s\n", apk_path);
         rc = 0;
         goto out;
     }
 
-    /* Phase 2: descend into each collected "~~" dir now that the outer iterate
-     * has released the lock. */
-    if (kver >= VERSION(6, 1, 0)) {
-        for (int i = 0; i < outer->name_count && !outer->found; i++) {
-            struct apk_inner_ctx inner = { 0 };
-            char *slot = outer->names + i * outer->name_len;
-            int plen = snprintf(outer->inner_path, outer->inner_path_len, "/data/app/%s/", slot);
-            if (plen <= 0 || plen >= (int)outer->inner_path_len) continue;
-            inner_dir = filp_open(outer->inner_path, O_RDONLY | O_NOFOLLOW, 0);
-            if (IS_ERR(inner_dir))
-                continue;
-            inner.dctx.actor = apk_inner_actor;
-            inner.dctx.pos = 0;
-            inner.outer_dir = outer->inner_path;
-            inner.result = apk_path;
-            inner.result_len = apk_path_len;
-            inner.package = pkg_buf;
-            iterate_dir(inner_dir, &inner.dctx);
-            filp_close(inner_dir, 0);
-            if (inner.found) {
-                outer->found = 1;
-                log_boot("apk found: %s\n", apk_path);
-                rc = 0;
-            }
-        }
-    } else {
+    /* Phase 2 (old kernels only): descend into each collected "~~" dir now
+     * that the outer iterate has released the lock. */
+    if (outer_int) {
         for (int i = 0; i < outer_int->name_count && !outer_int->found; i++) {
             struct apk_inner_ctx_int inner = { 0 };
             char *slot = outer_int->names + i * outer_int->name_len;
@@ -1038,9 +1047,9 @@ out:
     filp_close(app_dir, 0);
     set_priv_sel_allow(current, false);
 out_free:
+    if (flat) vfree(flat);
     if (outer) {
         if (outer->inner_path) vfree(outer->inner_path);
-        if (outer->names) vfree(outer->names);
         vfree(outer);
     }
     if (outer_int) {
@@ -1722,9 +1731,9 @@ static void after_execveat(hook_fargs5_t *args, void *udata)
 static void before_openat(hook_fargs4_t *args, void *udata)
 {
     
-    // cp len
+    // redirected flag
     args->local.data0 = 0;
-    // cp ptr
+    // original filename argument
     args->local.data1 = 0;
     // unhook flag
     args->local.data2 = 0;
@@ -1738,7 +1747,7 @@ static void before_openat(hook_fargs4_t *args, void *udata)
     const char __user *filename = (typeof(filename))syscall_argn(args, 1);
     char buf[256];
     long rc = compat_strncpy_from_user(buf, filename, sizeof(buf));
-    if (rc <= 0) return;
+    if (rc <= 0 || rc >= sizeof(buf)) return;
 
     int file_count = sizeof(ORIGIN_RC_FILES) / sizeof(ORIGIN_RC_FILES[0]);
     for (int i = 0; i < file_count; i++) {
@@ -1767,7 +1776,7 @@ static void before_openat(hook_fargs4_t *args, void *udata)
 
     loff_t off = 0;
     const char *ori_rc_data = kernel_read_file(origin_rc, &ori_len);
-    if (!ori_rc_data) goto out;
+    if (!ori_rc_data) goto free;
     kernel_write(newfp, ori_rc_data, ori_len, &off);
     if (off != ori_len) {
         log_boot("write replace rc error: %x\n", off);
@@ -1788,17 +1797,20 @@ static void before_openat(hook_fargs4_t *args, void *udata)
         goto free;
     }
 
-    int cplen = 0;
-    cplen = compat_copy_to_user((void *)filename, REPLACE_RC_FILE, sizeof(REPLACE_RC_FILE));
-    if (cplen > 0) {
-        args->local.data0 = cplen;
-        args->local.data1 = (uint64_t)args->arg1;
-        log_boot("redirect rc file: %x\n", args->local.data0);
-    } else {
-        void *__user up = copy_to_user_stack(REPLACE_RC_FILE, sizeof(REPLACE_RC_FILE));
-        args->arg1 = (uint64_t)up;
-        log_boot("redirect rc file stack: %llx\n", up);
+    /* Never overwrite init's filename allocation: /init.rc is shorter than
+     * REPLACE_RC_FILE, and the 64-byte table entries are not buffer sizes. */
+    uintptr_t sp = current_user_stack_pointer();
+    if (sp < sizeof(REPLACE_RC_FILE)) goto free;
+    sp = (sp - sizeof(REPLACE_RC_FILE)) & ~(uintptr_t)15;
+    int cplen = compat_copy_to_user((void *__user)sp, REPLACE_RC_FILE, sizeof(REPLACE_RC_FILE));
+    if (cplen != sizeof(REPLACE_RC_FILE)) {
+        log_boot("redirect rc file copy error: %d\n", cplen);
+        goto free;
     }
+    args->local.data0 = 1;
+    args->local.data1 = syscall_argn(args, 1);
+    set_syscall_argn(args, 1, sp);
+    log_boot("redirect rc file stack: %llx\n", sp);
 
 free:
     filp_close(newfp, 0);
@@ -1811,14 +1823,9 @@ out:
 
 static void after_openat(hook_fargs4_t *args, void *udata)
 {
-    if (args->local.data0 && args->local.data3 > 0) {
-        
-        const char *origin_rc = ORIGIN_RC_FILES[args->local.data3 - 1];
-        compat_copy_to_user(
-            (void *)args->local.data1,
-            origin_rc,
-            sizeof(ORIGIN_RC_FILES[args->local.data3 - 1]));
-        log_boot("restore rc file: %x\n", args->local.data0);
+    if (args->local.data0) {
+        set_syscall_argn(args, 1, args->local.data1);
+        log_boot("redirect rc file open result: %ld\n", (long)args->ret);
     }
     if (args->local.data2) {
         unhook_syscalln(__NR_openat, before_openat, after_openat);
@@ -1866,6 +1873,57 @@ static void after_security_inode_rename(hook_fargs5_t *args, void *udata)
     }
 }
 
+// int selinux_inode_rename(struct inode *old_inode, struct dentry *old_dentry,
+//                          struct inode *new_inode, struct dentry *new_dentry)
+static void after_selinux_inode_rename(hook_fargs4_t *args, void *udata)
+{
+    if ((int)args->ret >= 0) {
+        refresh_packages_list_tmp_rename((struct dentry *)args->arg1);
+    }
+}
+
+typedef int (*kp_kallsyms_lookup_size_offset_t)(unsigned long addr, unsigned long *symbolsize, unsigned long *offset);
+
+/* 1 if the body of caller_name branches (B or BL) to callee, 0 if it does not,
+ * -1 if that cannot be determined. LTO can inline an LSM wrapper into its
+ * caller and leave the out-of-line copy, still listed in kallsyms, uncalled. */
+static int calls_directly(const char *caller_name, unsigned long callee)
+{
+    kp_kallsyms_lookup_size_offset_t lookup_size_offset;
+    unsigned long caller, size = 0, offset = 0, pc;
+
+    lookup_size_offset = (kp_kallsyms_lookup_size_offset_t)kallsyms_lookup_name("kallsyms_lookup_size_offset");
+    caller = kallsyms_lookup_name(caller_name);
+    if (!lookup_size_offset || !caller || !lookup_size_offset(caller, &size, &offset) || offset || !size) return -1;
+
+    for (pc = caller; pc + 4 <= caller + size; pc += 4) {
+        uint32_t insn = *(uint32_t *)pc;
+        // B is 0b000101 and BL is 0b100101 in bits [31:26]. Bit 31 is the link
+        // bit, so masking it out (0x7c000000) leaves 0x14000000 for both.
+        if ((insn & 0x7c000000) != 0x14000000) continue;
+        // imm26 in bits [25:0] is a signed offset in instructions. Shifting
+        // left by 38 moves its sign bit to bit 63; the arithmetic shift right
+        // by 36 then sign-extends it and multiplies by 4 to get bytes.
+        if (pc + ((int64_t)((uint64_t)insn << 38) >> 36) == callee) return 1;
+    }
+    return 0;
+}
+
+static int hook_rename_wrapper(const char *name, const char *caller_name, hook_chain5_callback after)
+{
+    unsigned long addr = kallsyms_lookup_name(name);
+    hook_err_t rc;
+
+    if (!addr) return -ENOENT;
+    if (!calls_directly(caller_name, addr)) {
+        log_boot("%s is inlined into %s\n", name, caller_name);
+        return -ENOENT;
+    }
+    rc = hook_wrap5((void *)addr, 0, after, 0);
+    log_boot("hook %s rc: %d\n", name, rc);
+    return 0;
+}
+
 static void hook_rename_lsm(void)
 {
     unsigned long addr;
@@ -1877,21 +1935,17 @@ static void hook_rename_lsm(void)
         return;
     }
 
-    addr = kallsyms_lookup_name("security_path_rename");
-    if (addr) {
-        rc = hook_wrap5((void *)addr, 0, after_security_path_rename, 0);
-        log_boot("hook security_path_rename rc: %d\n", rc);
+    if (!hook_rename_wrapper("security_path_rename", "do_renameat2", after_security_path_rename)) return;
+    if (!hook_rename_wrapper("security_inode_rename", "vfs_rename", after_security_inode_rename)) return;
+
+    // Reached only through the LSM hook table, so it cannot be inlined away.
+    addr = kallsyms_lookup_name("selinux_inode_rename");
+    if (!addr) {
+        log_boot("no symbol: security_path_rename/security_inode_rename/selinux_inode_rename\n");
         return;
     }
-
-    addr = kallsyms_lookup_name("security_inode_rename");
-    if (addr) {
-        rc = hook_wrap5((void *)addr, 0, after_security_inode_rename, 0);
-        log_boot("hook security_inode_rename rc: %d\n", rc);
-        return;
-    }
-
-    log_boot("no symbol: security_path_rename/security_inode_rename\n");
+    rc = hook_wrap4((void *)addr, 0, after_selinux_inode_rename, 0);
+    log_boot("hook selinux_inode_rename rc: %d\n", rc);
 }
 
 #define EV_KEY 0x01
