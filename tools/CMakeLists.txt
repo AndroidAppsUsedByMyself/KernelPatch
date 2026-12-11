@@ -17,7 +17,11 @@ set(SOURCES
     kpm.c
     common.c
     bootimg.c
+    bootsign.c
+    avbsign.c
     x86_64.c
+    http_range.c
+    payload.c
 )
 
 add_executable(
